@@ -59,7 +59,7 @@ VOL_MNT_NAME = "vol"
 BUILD_DIR_NAME = "aosp"
 TMP_DIR_NAME = "tmp"
 DEFAULT_RESERVE_GB = 10.0
-MAX_CAP_GB = 75.0                   # Logical max cap: 75G compressed takes ~35-42G physical, leaving >35G free for root OS & swap
+MAX_CAP_GB = 70.0                   # Logical max cap: 70G compressed takes ~30-38G physical, leaving >=20G raw for swap & tmp
 MIN_VIABLE_FREE_GB = 25.0           # below this, btrfs mode cannot pay rent
 _COMPRESS_OPTS = "compress=zstd:1,noatime"
 

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -204,9 +205,52 @@ def restore_graph(build_root: Path, store, mhash: str, lunch: str) -> bool:
         log.warn(f"graph restore from {tag} unpacked but no "
                  "out/soong/build*.ninja present — bank is corrupt")
         return False
+    shaped = shape_ninja_pools(build_root)
     log.ok(f"restored banked ninja graph from {tag} "
-           f"(soong graph: {graphs[0].name})")
+           f"(soong graph: {graphs[0].name}, pools shaped: {shaped})")
     return True
+
+
+def shape_ninja_pools(build_root: Path,
+                      highmem_depth: Optional[int] = None) -> int:
+    """Cap high-memory ninja pools (highmem_pool / local_pool) in banked graphs.
+
+    Prevents concurrent ld.lld ThinLTO / R8 / D8 / metalava invocations from
+    spiking RSS past 16 GiB during -j 6/-j 8 direct-ninja execution, while
+    preserving exact file mtimes so G3 freshness and ninja restat stay valid.
+    """
+    if highmem_depth is None:
+        try:
+            highmem_depth = max(1, int(os.environ.get("FORGE_HIGHMEM_POOL_DEPTH", "2")))
+        except ValueError:
+            highmem_depth = 2
+
+    out = build_root / "out"
+    if not out.exists():
+        return 0
+
+    candidates = list((out / "soong").glob("build*.ninja")) + list(out.glob("build-*.ninja"))
+    pool_re = re.compile(
+        r"(pool\s+(?:highmem_pool|local_pool)\s*\n\s*depth\s*=\s*)(\d+)"
+    )
+    changed = 0
+    for path in candidates:
+        if not path.is_file():
+            continue
+        try:
+            st = path.stat()
+            text = path.read_text(encoding="utf-8", errors="replace")
+            new_text, n = pool_re.subn(
+                lambda m: f"{m.group(1)}{min(int(m.group(2)), highmem_depth)}",
+                text,
+            )
+            if n > 0 and new_text != text:
+                path.write_text(new_text, encoding="utf-8")
+                os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+                changed += 1
+        except OSError:
+            pass
+    return changed
 
 
 def validate_goal(build_root: Path, goal: str) -> Optional[str]:

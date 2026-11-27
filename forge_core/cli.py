@@ -329,8 +329,21 @@ def _run_single_slice(plan, store, build_root: Path, budget: int, args, use_ccac
     syncer.ensure_prebuilts(build_root)
 
     log_file = Path(args.log or "/tmp/forge-slice.log")
-    res = engine.run_slice(plan, build_root, plan.rom.build_target, budget,
-                           log_file, use_ccache=use_ccache)
+    src_tag = t.get("src_tag", "")
+    mhash = src_tag.replace("src-", "") if src_tag.startswith("src-") else getattr(plan, "mhash", "")
+    prev_require_bypass = os.environ.get("FORGE_REQUIRE_BYPASS")
+    if prev_require_bypass is None and mhash:
+        try:
+            if store.exists(graph.graph_tag(mhash, plan.rom.lunch)):
+                os.environ["FORGE_REQUIRE_BYPASS"] = "1"
+        except Exception:
+            pass
+    try:
+        res = engine.run_slice(plan, build_root, plan.rom.build_target, budget,
+                               log_file, use_ccache=use_ccache)
+    finally:
+        if prev_require_bypass is None:
+            os.environ.pop("FORGE_REQUIRE_BYPASS", None)
     # done-requires-zip: rc==0 alone is NOT success (the second half of the
     # premature-verification bug — dag.finalize_classification)
     if res["classification"] == "done":
@@ -343,11 +356,17 @@ def _run_single_slice(plan, store, build_root: Path, budget: int, args, use_ccac
     log.out("stop_reason", str(res.get("stop_reason", "")))
     log.out("rom_zip", str(rom_zip) if rom_zip else "")
     engine.slice_summary(res, log_file, build_root / "out", budget)
+    if res["classification"] != "done" and log_file.exists():
+        try:
+            tail = log_file.read_text(encoding="utf-8", errors="replace").splitlines()[-40:]
+            if tail:
+                log.summary("\n<details><summary>Build log tail (last 40 lines)</summary>\n\n```text\n"
+                            + "\n".join(tail) + "\n```\n</details>\n")
+        except Exception:
+            pass
 
     # Bank graph if the analysis produced one and mhash exists — fresh
     # mints also cut + bank the deterministic-tree mtime manifest (P0-3)
-    src_tag = t.get("src_tag", "")
-    mhash = src_tag.replace("src-", "") if src_tag.startswith("src-") else getattr(plan, "mhash", "")
     if mhash:
         try:
             gtag = graph.graph_tag(mhash, plan.rom.lunch)
@@ -677,6 +696,16 @@ def cmd_slice(args, root: Path) -> int:
             mhash = src_tag.replace("src-", "") if src_tag.startswith("src-") else getattr(plan, "mhash", "")
             if mhash:
                 graph.restore_graph(build_root, store, mhash, plan.rom.lunch)
+        else:
+            # Even after restoring an out-state (e.g. partial/crit s4 bank),
+            # ensure a valid frozen graph is overlaid and pools are shaped so
+            # Direct Ninja Bypass engages without waking soong_build.
+            mhash = src_tag.replace("src-", "") if src_tag.startswith("src-") else getattr(plan, "mhash", "")
+            if not engine.discover_graph(build_root) and mhash:
+                if graph.restore_graph(build_root, store, mhash, plan.rom.lunch):
+                    _normalize_tree_mtimes(plan, build_root, store, src_tag)
+            else:
+                graph.shape_ninja_pools(build_root)
 
     wall_budget = int(getattr(args, "until_budget", 0) or os.environ.get("FORGE_UNTIL_BUDGET_S", 0) or 0)
     if not wall_budget:

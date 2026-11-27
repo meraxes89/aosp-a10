@@ -405,6 +405,13 @@ def run_slice(plan, build_root: Path, target: str, budget_s: int,
     if combined:
         log.ok(f"slice mode: {mode} (bypassing soong_ui entirely — "
                f"frozen graph {combined.name})")
+    elif os.environ.get("FORGE_REQUIRE_BYPASS") == "1" and not allow_missing_deps:
+        msg = ("bypass REQUIRED (FORGE_REQUIRE_BYPASS=1) but bypass_ready() "
+               "refused — refusing to wake 32.6 GiB soong_ui on a build slot")
+        log.warn(msg)
+        log.summary(f"### Bypass Guard Refusal\n{msg}\n")
+        return {"rc": 1, "elapsed_s": 0, "classification": "error",
+                "rom_zip": "", "stop_reason": "bypass-required", "disk": {}}
     else:
         log.warn(f"slice mode: {mode} (full soong_ui pipeline — a gate "
                  "refusal above explains why; expect the fused analysis "

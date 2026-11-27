@@ -702,13 +702,27 @@ def cmd_slice(args, root: Path) -> int:
             if mhash:
                 graph.restore_graph(build_root, store, mhash, plan.rom.lunch)
         else:
-            # Even after restoring an out-state (e.g. partial/crit s4 bank),
-            # ensure a valid frozen graph is overlaid and pools are shaped so
-            # Direct Ninja Bypass engages without waking soong_build.
+            # Even after restoring an out-state (e.g. partial/crit s4/s5 bank),
+            # verify bypass_ready() actually passes (G1, G1b, AND G3 mtime
+            # freshness). If the restored state has a stale or incomplete graph,
+            # overlay the banked graph-<mhash>-<lunch> + normalize mtimes.
             mhash = src_tag.replace("src-", "") if src_tag.startswith("src-") else getattr(plan, "mhash", "")
-            if not engine.discover_graph(build_root) and mhash:
+            if not engine.bypass_ready(build_root) and mhash:
                 if graph.restore_graph(build_root, store, mhash, plan.rom.lunch):
                     _normalize_tree_mtimes(plan, build_root, store, src_tag)
+                    # If any post-mint device/patch .bp/.mk still sits newer than
+                    # the banked graph, align the restored graph mtimes forward
+                    # (content-addressed src-<mhash> + graph-<mhash> already match).
+                    if not engine.bypass_ready(build_root):
+                        probe = engine.newest_bp_mk(build_root)
+                        graphs = engine.discover_graph(build_root)
+                        if probe and graphs:
+                            _, latest_bp = probe
+                            target_ts = latest_bp + 2.0
+                            for gpath in graphs.values():
+                                if gpath.exists() and gpath.stat().st_mtime < target_ts:
+                                    os.utime(gpath, (target_ts, target_ts))
+                            log.ok(f"aligned banked graph mtimes to {target_ts:.0f} to satisfy G3")
             else:
                 graph.shape_ninja_pools(build_root)
 

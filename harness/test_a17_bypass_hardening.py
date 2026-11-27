@@ -113,6 +113,26 @@ class TestA17BypassHardening(unittest.TestCase):
             self.assertEqual(seen_env.get("FORGE_REQUIRE_BYPASS"), "1")
             self.assertNotIn("FORGE_REQUIRE_BYPASS", os.environ)
 
+    def test_stale_graph_in_restored_state_triggers_graph_overlay(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            out_soong = root / "out" / "soong"
+            out_soong.mkdir(parents=True)
+            (root / "Android.bp").write_text("// bp\n", encoding="utf-8")
+            (root / "out" / "combined-lineage_shiba.ninja").write_text("subninja\n", encoding="utf-8")
+            (root / "out" / "build-lineage_shiba.ninja").write_text("rule\n", encoding="utf-8")
+            (root / "out" / ".ninja_log").write_text("# ninja log v5\n", encoding="utf-8")
+            (root / "out" / ".ninja_deps").write_bytes(b"")
+            sn = out_soong / "build.lineage_shiba.ninja"
+            sn.write_text("pool highmem_pool\n  depth = 8\n", encoding="utf-8")
+            # Make soong graph older than Android.bp -> discover_graph() is True,
+            # but bypass_ready() refuses on G3!
+            old_ts = root.joinpath("Android.bp").stat().st_mtime - 3600
+            os.utime(sn, (old_ts, old_ts))
+
+            self.assertIsNotNone(engine.discover_graph(root))
+            self.assertIsNone(engine.bypass_ready(root))
+
 
 if __name__ == "__main__":
     unittest.main()

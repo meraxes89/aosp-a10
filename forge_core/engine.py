@@ -541,12 +541,18 @@ def run_slice(plan, build_root: Path, target: str, budget_s: int,
         cached_free_disk = 0.0
         cached_disk_label = ""
         spinner_idx = 0
-        last_permanent_time = time.time()
+        last_permanent_time = 0.0
         last_milestone_done = 0
         last_milestone_pct = 0
+        try:
+            pulse_interval_s = max(1.0, float(os.environ.get("FORGE_PULSE_INTERVAL_S", "2.0")))
+        except ValueError:
+            pulse_interval_s = 2.0
+        is_tty = sys.stdout.isatty()
 
         while not stop.wait(1.0):
             # 1. Read latest active step from build_log
+            streamed_lines: List[str] = []
             try:
                 if build_log.exists():
                     with open(build_log, "r", encoding="utf-8", errors="replace") as f:
@@ -555,8 +561,19 @@ def run_slice(plan, build_root: Path, target: str, budget_s: int,
                         last_log_pos = f.tell()
                         for line in new_lines:
                             line_str = line.strip()
-                            if line_str.startswith("[") or "ninja:" in line_str or "target" in line_str or "FAILED" in line_str or "Copy:" in line_str or "Install:" in line_str:
-                                latest_action = line_str[:65]
+                            if not line_str:
+                                continue
+                            if (line_str.startswith("[") or "ninja:" in line_str
+                                    or "target" in line_str or "FAILED" in line_str
+                                    or "error:" in line_str or "Copy:" in line_str
+                                    or "Install:" in line_str or "analyzing" in line_str
+                                    or "bootstrap" in line_str):
+                                latest_action = line_str[:100]
+                            if ("FAILED" in line_str or "error:" in line_str
+                                    or "ninja:" in line_str or "analyzing" in line_str
+                                    or "bootstrap" in line_str or "Package" in line_str):
+                                if len(streamed_lines) < 5:
+                                    streamed_lines.append(line_str[:160])
             except Exception:
                 pass
 
@@ -607,22 +624,27 @@ def run_slice(plan, build_root: Path, target: str, budget_s: int,
             # Check milestone / pulse trigger
             now_time = time.time()
             is_milestone = (total > 0 and (done >= last_milestone_done + 500 or (pct >= last_milestone_pct + 1 and pct > 0)))
-            is_pulse = (now_time - last_permanent_time >= 20.0)
+            is_pulse = (now_time - last_permanent_time >= pulse_interval_s)
+
+            for sline in streamed_lines:
+                sys.stdout.write(f"[{now_str}] [BUILD] {sline}\n")
 
             if is_milestone or is_pulse:
                 tag_label = "MILESTONE" if is_milestone else "PULSE"
                 storage_info = _btrfs_savings()
+                prefix = "\r" if is_tty else ""
+                suffix = "\x1b[K\n" if is_tty else "\n"
                 sys.stdout.write(
-                    f"\r[{now_str}] [{tag_label}] {prog_label} {latest_action} | "
+                    f"{prefix}[{now_str}] [{tag_label}] {prog_label} {latest_action} | "
                     f"{budget_str}{storage_info} | {mem_str} | "
-                    f"Disk({cached_disk_label}): {cached_free_disk:.1f}G free\x1b[K\n"
+                    f"Disk({cached_disk_label}): {cached_free_disk:.1f}G free{suffix}"
                 )
                 sys.stdout.flush()
                 last_permanent_time = now_time
                 if is_milestone:
                     last_milestone_done = done
                     last_milestone_pct = pct
-            elif sys.stdout.isatty():
+            elif is_tty:
                 spinner = SPINNER_FRAMES[spinner_idx]
                 sys.stdout.write(
                     f"\r[{now_str}] {spinner} {prog_label} {latest_action} | "
@@ -631,6 +653,8 @@ def run_slice(plan, build_root: Path, target: str, budget_s: int,
                 )
                 sys.stdout.flush()
                 spinner_idx = (spinner_idx + 1) % len(SPINNER_FRAMES)
+            elif streamed_lines:
+                sys.stdout.flush()
 
             if pct - notified["pct"] >= 5:
                 notified["pct"] = pct

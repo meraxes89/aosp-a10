@@ -26,6 +26,11 @@ import time
 from pathlib import Path
 from typing import Dict, List, Optional
 
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(line_buffering=True)
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(line_buffering=True)
+
 from . import __version__
 from . import chunker, config, dag, engine, env as fenv, gate as fgate
 from . import graph, log, mine, relay, storage, syncer, turbo

@@ -185,7 +185,16 @@ def gate(store, tag: str, key: str = "", min_score: int = DEFAULT_MIN_SCORE,
                 "model": str(info["model"]),
                 "reason": "a target-silicon peer already claimed"}
 
-    # 2. non-target: scoreboard wait — give target silicon time to land
+    # 2. strict fast-discard: non-target runners can never claim in strict mode,
+    #    so discard immediately (<1s) instead of holding concurrency for wait_s.
+    if strict:
+        log.warn(f"mining [STRICT]: rejecting slow silicon immediately "
+                 f"({info['model']}, score {info['score']} < {min_score})")
+        return {"role": "discarded", "score": str(info["score"]),
+                "model": str(info["model"]),
+                "reason": f"strict mining: score {info['score']} < {min_score} (fast-discard)"}
+
+    # 3. non-target (non-strict): scoreboard wait — give target silicon time to land
     deadline = clock_fn() + wait_s
     while clock_fn() < deadline:
         if _exists(store, tag):
@@ -198,14 +207,7 @@ def gate(store, tag: str, key: str = "", min_score: int = DEFAULT_MIN_SCORE,
                 "model": str(info["model"]),
                 "reason": "peer claimed at the fallback deadline"}
 
-    # 3. fallback: check strict mode before claiming slower silicon
-    if strict:
-        log.warn(f"mining [STRICT]: no target silicon (>= {min_score}) appeared in {wait_s}s — "
-                 f"rejecting slow silicon ({info['model']}, score {info['score']})")
-        return {"role": "discarded", "score": str(info["score"]),
-                "model": str(info["model"]),
-                "reason": f"strict mining: no target silicon (>= {min_score}) appeared in {wait_s}s"}
-
+    # 4. fallback: claim slower silicon after scoreboard timeout
     meta["fallback"] = True
     if claim(store, tag, meta):
         log.warn(f"mining: no target silicon appeared in {wait_s}s — "

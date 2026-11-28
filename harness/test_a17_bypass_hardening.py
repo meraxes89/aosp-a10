@@ -34,7 +34,7 @@ class TestA17BypassHardening(unittest.TestCase):
             self.assertEqual(changed, 1)
             txt = nf.read_text(encoding="utf-8")
             self.assertIn("pool highmem_pool\n  depth = 2", txt)
-            self.assertIn("pool local_pool\n  depth = 2", txt)
+            self.assertIn("pool local_pool\n  depth = 4", txt)
             self.assertIn("pool small_pool\n  depth = 1", txt)
             self.assertEqual(nf.stat().st_mtime_ns, orig_ns)
 

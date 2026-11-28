@@ -52,26 +52,20 @@ STOP_MEMORY = "memory"
 ROOT_PURGE_GB = 1.5             # / below this -> emergency purge caches
 ROOT_STOP_GB = 0.8             # / below this after purge -> SIGINT (eviction
                                #    of the runner daemon loses EVERYTHING)
-PHYS_WARN_GB = 6.0             # backing mount low -> fstrim + ladder
-PHYS_STOP_GB = 2.0             # backing mount critical -> stop
-LOGICAL_STOP_GB = 2.0          # free space inside the btrfs volume
+PHYS_WARN_GB = 6.0             # backing mount low -> ladder
+PHYS_STOP_GB = 4.5             # backing mount critical -> stop cleanly before /mnt ENOSPC
+LOGICAL_STOP_GB = 2.5          # free space inside the btrfs volume
 
-# cgroup v2 phase envelopes (P0-5.4) — scoped CORRECTLY per phase:
-#   exec     : hard MemoryMax=13G + MemorySwapMax=6G (ninja -j8 workers,
-#              ~13 GiB RSS of clang/javac — a real ceiling, safe to cap)
-#   analysis : NO MemoryMax at all — capping a 32.6 GiB live set at any
-#              lower number is just a slower death (R2/R3). Instead
-#              MemoryHigh=16G: the kernel reclaims INSIDE the process
-#              (throttling it) rather than globally (starving the runner
-#              daemon), converting the hard livelock into a slow-but-
-#              alive process the early watchdog can stop cleanly. This
-#              is the honest version of what the GOMEMLIMIT commits
-#              intended: shaping from OUTSIDE the env -i boundary, where
-#              it actually reaches the process.
+# cgroup v2 phase envelopes — runner lives in forge.slice/guard (memory.min=1400M,
+# swap=0); build runs in sibling forge.slice with MemoryHigh throttling before
+# MemoryMax so host RAM + Runner.Worker are never starved.
 CG_PHASE_LIMITS = {
     "analysis": {"MemoryHigh": "16G", "CPUQuota": "350%"},
-    "exec":     {"MemoryMax": "13G", "MemorySwapMax": "6G",
-                 "CPUQuota": "380%"},
+    "exec":     {"MemoryHigh": "8G", "MemoryMax": "9500M",
+                 "MemorySwapMax": "6G", "CPUWeight": "20",
+                 "IOWeight": "10", "TasksMax": "8192",
+                 "OOMPolicy": "continue", "Slice": "forge.slice",
+                 "Delegate": "yes"},
 }
 
 
@@ -144,7 +138,7 @@ def build_env(plan, build_root: Path, use_ccache: bool = False, phase: str = "ex
         # hazard the 14-point gate cannot see). Turbo warmups set it
         # explicitly via the allow_missing_deps parameter; a genuinely
         # missing dep in the main chain should fail LOUD, not stub.
-        "JAVA_TOOL_OPTIONS": e.get("JAVA_TOOL_OPTIONS", "-Xmx2560m -XX:+UseG1GC -XX:MaxGCPauseMillis=200"),
+        "JAVA_TOOL_OPTIONS": e.get("JAVA_TOOL_OPTIONS", "-XX:MaxRAM=2g -XX:+UseSerialGC -XX:ActiveProcessorCount=2"),
     })
     if "ALLOW_MISSING_DEPENDENCIES" not in e and os.environ.get("ALLOW_MISSING_DEPENDENCIES"):
         e["ALLOW_MISSING_DEPENDENCIES"] = os.environ["ALLOW_MISSING_DEPENDENCIES"]
@@ -163,9 +157,12 @@ def build_env(plan, build_root: Path, use_ccache: bool = False, phase: str = "ex
         e["GOGC"] = "50"
         e["GOMAXPROCS"] = "2"
     else:
-        # Default exec phase: honor explicit override if given
-        if "FORGE_SOONG_MEM_LIMIT" in os.environ:
-            e["GOMEMLIMIT"] = os.environ["FORGE_SOONG_MEM_LIMIT"]
+        # exec phase: /proc/meminfo is not cgroup-aware, so pin Go/JVM/glibc
+        # allocators to stay well inside MemoryHigh=8G / MemoryMax=9.5G.
+        e["GOMEMLIMIT"] = os.environ.get("FORGE_SOONG_MEM_LIMIT", "1500MiB")
+        e["GOGC"] = os.environ.get("FORGE_GOGC", "50")
+        e["GOMAXPROCS"] = os.environ.get("FORGE_GOMAXPROCS", "2")
+        e["MALLOC_ARENA_MAX"] = os.environ.get("FORGE_MALLOC_ARENA_MAX", "2")
 
     for k, v in plan.rom.env.items():
         e[str(k)] = str(v)
@@ -226,6 +223,8 @@ def optimal_jobs(plan) -> int:
         pass
 
     total_mem_gb = mem_gb + swap_gb
+    if plan and getattr(plan.rom, "android_version", 13) >= 15 and cores >= 4:
+        return 6 if total_mem_gb >= 18.0 else 4
     # Zen 5 / EPYC with AVX-512 and ample RAM+Swap buffer
     if (is_zen or has_avx512) and total_mem_gb >= 20.0 and cores >= 4:
         return 8 if has_avx512 and total_mem_gb >= 22.0 else 6
@@ -340,7 +339,8 @@ def _launcher(plan, soong_ui: Path, jobs: int, target: str,
     if env_overrides:
         for k in ("ALLOW_MISSING_DEPENDENCIES", "TARGET_RELEASE", "WITH_DEXPREOPT",
                   "DONT_INSTALL_DEX_DEBUG_INFO", "JAVA_TOOL_OPTIONS", "GOGC",
-                  "GOMAXPROCS", "GODEBUG", "GOMEMLIMIT", "OUT_DIR", "NINJA_ARGS"):
+                  "GOMAXPROCS", "GODEBUG", "GOMEMLIMIT", "MALLOC_ARENA_MAX",
+                  "OUT_DIR", "NINJA_ARGS"):
             if k in env_overrides:
                 exports.append(f"export {k}={shlex.quote(str(env_overrides[k]))};")
         for k, v in plan.rom.env.items():
@@ -356,7 +356,7 @@ def _launcher(plan, soong_ui: Path, jobs: int, target: str,
             f"lunch {combo} >/dev/null 2>&1; "
             f"{export_str}"
             f"export NINJA_STATUS='{NINJA_BYPASS_STATUS}'; "
-            f"exec {ninja_bin} -f {combined} -j {jobs} {target}"
+            f"exec {ninja_bin} -f {combined} -j {jobs} -l 4.5 {target}"
         )
     return (
         "set +eu; "
@@ -468,7 +468,7 @@ def run_slice(plan, build_root: Path, target: str, budget_s: int,
     #             class B, runs #16-#21) — so we purge, then stop early and
     #             bank instead of dying unbanked.
     def disk_watchdog() -> None:
-        while not stop.wait(15):
+        while not stop.wait(3):
             try:
                 snap = storage.snapshot(build_root)
             except Exception:  # noqa: BLE001 — monitoring must never kill us
@@ -675,8 +675,10 @@ def run_slice(plan, build_root: Path, target: str, budget_s: int,
     #   (R4: the critical-path slot entered analysis with 9.4 GiB free,
     #   was refused every chunk, and died at exactly the turbo's survival
     #   envelope minus one 2 GiB grant).
+    # Dynamic mid-build swap chunking is disabled by default (I1 fixed-/mnt invariant);
+    # opt-in only via FORGE_SWAP_MAX_CHUNKS > 0 when explicitly needed.
     dynamic_swap_chunks: List[Path] = []
-    swap_max_chunks = int(os.environ.get("FORGE_SWAP_MAX_CHUNKS", "8") or 8)
+    swap_max_chunks = int(os.environ.get("FORGE_SWAP_MAX_CHUNKS", "0") or 0)
 
     def dynamic_swap_watchdog() -> None:
         while not stop.wait(3.0):

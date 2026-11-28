@@ -213,26 +213,28 @@ def restore_graph(build_root: Path, store, mhash: str, lunch: str) -> bool:
 
 def shape_ninja_pools(build_root: Path,
                       highmem_depth: Optional[int] = None) -> int:
-    """Cap high-memory ninja pools (highmem_pool / local_pool) in banked graphs.
+    """Cap high-memory ninja pools and ThinLTO/lld thread counts in banked graphs.
 
     Prevents concurrent ld.lld ThinLTO / R8 / D8 / metalava invocations from
-    spiking RSS past 16 GiB during -j 6/-j 8 direct-ninja execution, while
-    preserving exact file mtimes so G3 freshness and ninja restat stay valid.
+    spiking RSS past host RAM during direct-ninja execution, while preserving
+    exact file mtimes so G3 freshness and ninja restat stay valid.
     """
     if highmem_depth is None:
         try:
-            highmem_depth = max(1, int(os.environ.get("FORGE_HIGHMEM_POOL_DEPTH", "2")))
+            highmem_depth = max(1, int(os.environ.get("FORGE_HIGHMEM_POOL_DEPTH", "1")))
         except ValueError:
-            highmem_depth = 2
+            highmem_depth = 1
+    local_depth = max(2, highmem_depth * 2)
 
     out = build_root / "out"
     if not out.exists():
         return 0
 
     candidates = list((out / "soong").glob("build*.ninja")) + list(out.glob("build-*.ninja"))
-    pool_re = re.compile(
-        r"(pool\s+(?:highmem_pool|local_pool)\s*\n\s*depth\s*=\s*)(\d+)"
-    )
+    highmem_re = re.compile(r"(pool\s+highmem_pool\s*\n\s*depth\s*=\s*)(\d+)")
+    local_re = re.compile(r"(pool\s+local_pool\s*\n\s*depth\s*=\s*)(\d+)")
+    thinlto_re = re.compile(r"--thinlto-jobs=(?:all|\d+)")
+    lld_threads_re = re.compile(r"(ld\.lld[^\n]*?--threads=)(\d+)")
     changed = 0
     for path in candidates:
         if not path.is_file():
@@ -240,11 +242,20 @@ def shape_ninja_pools(build_root: Path,
         try:
             st = path.stat()
             text = path.read_text(encoding="utf-8", errors="replace")
-            new_text, n = pool_re.subn(
+            new_text = highmem_re.sub(
                 lambda m: f"{m.group(1)}{min(int(m.group(2)), highmem_depth)}",
                 text,
             )
-            if n > 0 and new_text != text:
+            new_text = local_re.sub(
+                lambda m: f"{m.group(1)}{min(int(m.group(2)), local_depth)}",
+                new_text,
+            )
+            new_text = thinlto_re.sub("--thinlto-jobs=2", new_text)
+            new_text = lld_threads_re.sub(
+                lambda m: f"{m.group(1)}{min(int(m.group(2)), 2)}",
+                new_text,
+            )
+            if new_text != text:
                 path.write_text(new_text, encoding="utf-8")
                 os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
                 changed += 1

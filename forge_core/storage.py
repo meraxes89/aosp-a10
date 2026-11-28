@@ -59,9 +59,13 @@ VOL_MNT_NAME = "vol"
 BUILD_DIR_NAME = "aosp"
 TMP_DIR_NAME = "tmp"
 DEFAULT_RESERVE_GB = 10.0
-MAX_CAP_GB = 70.0                   # Logical max cap: 70G compressed takes ~30-38G physical, leaving >=20G raw for swap & tmp
+MAX_CAP_GB = 70.0                   # Logical max cap
 MIN_VIABLE_FREE_GB = 25.0           # below this, btrfs mode cannot pay rent
-_COMPRESS_OPTS = "compress=zstd:1,noatime"
+FIXED_SWAP_GB = 8.0
+FIXED_TMP_GB = 4.0
+FIXED_BALLAST_GB = 3.0
+FIXED_MNT_FLOOR_GB = 6.0
+_COMPRESS_OPTS = "compress=zstd:2,noatime,commit=30,space_cache=v2"
 
 
 class StorageError(Exception):
@@ -178,11 +182,25 @@ def _ensure_btrfs_progs() -> bool:
 def _mount_vol(img: Path, mnt: Path) -> bool:
     mnt.mkdir(parents=True, exist_ok=True)
     _sudo(["modprobe", "btrfs"])
-    r = _sudo(["mount", "-o", f"loop,{_COMPRESS_OPTS}", str(img), str(mnt)],
-              timeout=120)
-    if r.returncode != 0:
-        log.warn(f"btrfs loop mount failed: {r.stderr.strip()[:160]}")
-        return False
+    # Prefer losetup --direct-io=on to eliminate double page-cache tax
+    # (btrfs page cache + backing-file page cache) on 15.6 GiB hosts.
+    lo = _sudo(["losetup", "--find", "--show", "--direct-io=on",
+                "--sector-size", "4096", str(img)], timeout=60)
+    if lo.returncode == 0 and lo.stdout.strip().startswith("/dev/loop"):
+        loop_dev = lo.stdout.strip()
+        dev_name = Path(loop_dev).name
+        _sudo(["sh", "-c", f"echo 128 > /sys/block/{dev_name}/queue/read_ahead_kb 2>/dev/null || true"])
+        r = _sudo(["mount", "-o", _COMPRESS_OPTS, loop_dev, str(mnt)], timeout=120)
+        if r.returncode != 0:
+            _sudo(["losetup", "-d", loop_dev])
+            log.warn(f"btrfs direct-io mount failed: {r.stderr.strip()[:160]}")
+            return False
+    else:
+        r = _sudo(["mount", "-o", f"loop,{_COMPRESS_OPTS}", str(img), str(mnt)],
+                  timeout=120)
+        if r.returncode != 0:
+            log.warn(f"btrfs loop mount failed: {r.stderr.strip()[:160]}")
+            return False
     # mountpoint is root-owned after mount; hand it to the runner user
     _sudo(["chown", "-R", f"{os.getuid()}:{os.getgid()}", str(mnt)])
     return True
@@ -249,23 +267,34 @@ def ensure_volume(force: bool = False) -> VolumeState:
         return _plain_state("btrfs-progs unavailable")
 
     if not img.exists():
-        raw_cap = compute_cap_gb(free)
+        # Reserve fixed physical allocations (8G swap + 4G tmp + 3G ballast + 6G floor)
+        # when on a full runner mount so /mnt can never be overcommitted.
+        fixed_reserve = (FIXED_SWAP_GB + FIXED_TMP_GB + FIXED_BALLAST_GB + FIXED_MNT_FLOOR_GB
+                         if free >= 40.0 else reserve_gb())
+        raw_cap = max(0.0, free - fixed_reserve)
         cap = min(raw_cap, MAX_CAP_GB)
         if cap < 10:
             return _plain_state(
                 f"cap {cap:.0f} GiB too small after reserve "
-                f"({reserve_gb():.0f} GiB held back)")
+                f"({fixed_reserve:.0f} GiB held back)")
         base.mkdir(parents=True, exist_ok=True)
         _sudo(["chown", "-R", f"{os.getuid()}:{os.getgid()}", str(base)])
-        r = _sudo(["truncate", "-s", f"{int(cap)}G", str(img)])
+        # fallocate fixes physical blocks upfront (zero sparse overcommit -> no loop0 EIO)
+        r = _sudo(["fallocate", "-l", f"{int(cap)}G", str(img)], timeout=240)
         if r.returncode != 0:
-            return _plain_state(f"truncate failed: {r.stderr[:120]}")
+            r = _sudo(["truncate", "-s", f"{int(cap)}G", str(img)])
+        if r.returncode != 0:
+            return _plain_state(f"fallocate/truncate failed: {r.stderr[:120]}")
         r = _sudo(["mkfs.btrfs", "-q", str(img)], timeout=240)
         if r.returncode != 0:
             img.unlink(missing_ok=True)
             return _plain_state(f"mkfs.btrfs failed: {r.stderr[:160]}")
-        log.ok(f"build volume: btrfs zstd:1, cap {cap:.0f} GiB (max {MAX_CAP_GB:.0f}G) "
-               f"({free:.0f} GiB free minus {reserve_gb():.0f} GiB reserve)")
+        log.ok(f"build volume: btrfs zstd:2 direct-io, fixed cap {cap:.0f} GiB "
+               f"({free:.0f} GiB free minus {fixed_reserve:.0f} GiB fixed reserve)")
+
+        # Provision bounded 4 GiB tmp.img (ext4) + 3 GiB ballast if space allows
+        if free >= 40.0:
+            _provision_fixed_tmp_and_ballast(base)
 
     if not _mount_vol(img, mnt):
         # a stale image from a crashed step/run: mounts never survive
@@ -295,6 +324,27 @@ def _plain_state(reason: str) -> VolumeState:
                        vol_mnt="", img_path="", cap_gb=0.0,
                        build_root=str(root), reason=reason,
                        tmp_dir=str(_ensure_tmp(base)))
+
+
+def _provision_fixed_tmp_and_ballast(base: Path) -> None:
+    """Create bounded 4 GiB ext4 tmp.img and 3 GiB ballast file on host /mnt."""
+    tmp_img = base / "tmp.img"
+    tmp_mnt = base / TMP_DIR_NAME
+    if not tmp_img.exists() and _proc_mounts().get(str(tmp_mnt)) != "ext4":
+        r = _sudo(["fallocate", "-l", f"{int(FIXED_TMP_GB)}G", str(tmp_img)], timeout=120)
+        if r.returncode == 0:
+            if _sudo(["mkfs.ext4", "-q", "-F", str(tmp_img)], timeout=120).returncode == 0:
+                tmp_mnt.mkdir(parents=True, exist_ok=True)
+                if _sudo(["mount", "-o", "loop,noatime", str(tmp_img), str(tmp_mnt)], timeout=60).returncode == 0:
+                    _sudo(["chmod", "1777", str(tmp_mnt)])
+                    log.ok(f"bounded TMPDIR: {int(FIXED_TMP_GB)} GiB ext4 loop at {tmp_mnt}")
+                else:
+                    tmp_img.unlink(missing_ok=True)
+            else:
+                tmp_img.unlink(missing_ok=True)
+    ballast = base / "ballast"
+    if not ballast.exists():
+        _sudo(["fallocate", "-l", f"{int(FIXED_BALLAST_GB)}G", str(ballast)], timeout=60)
 
 
 def _ensure_tmp(base: Path) -> Path:
@@ -376,12 +426,20 @@ def snapshot(build_root: Path) -> DiskSnapshot:
 
 
 def trim(vol_mnt: Optional[str] = None) -> float:
-    """fstrim the volume → punch holes in the sparse image → give bytes back
-    to the backing mount. Returns physical free GiB after (0.0 if N/A)."""
+    """fstrim the volume ONLY if forge.img is sparse; never re-sparsify a
+    fallocate'd fixed-size build.img (preserves storage invariant I1)."""
     mnt = vol_mnt or str(backing_dir() / VOL_MNT_NAME)
     base = str(backing_dir())
     if _proc_mounts().get(mnt) != "btrfs":
         return 0.0
+    img = Path(base) / IMG_NAME
+    try:
+        if img.exists():
+            st = img.stat()
+            if st.st_blocks * 512 >= st.st_size * 0.90:
+                return _df_free_gb(base)
+    except OSError:
+        pass
     before = _df_free_gb(base)
     _sudo(["fstrim", "-v", mnt], timeout=180)
     after = _df_free_gb(base)

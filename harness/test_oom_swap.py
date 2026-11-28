@@ -72,7 +72,7 @@ class TestOomSwap(unittest.TestCase):
         # 1. Exec phase (default): JAVA_TOOL_OPTIONS capped, GOMEMLIMIT unset unless overridden
         env_exec = engine.build_env(plan, self.root / "build_test", phase="exec")
         self.assertIn("JAVA_TOOL_OPTIONS", env_exec)
-        self.assertIn("-Xmx2560m", env_exec["JAVA_TOOL_OPTIONS"])
+        self.assertIn("-XX:MaxRAM=2g", env_exec["JAVA_TOOL_OPTIONS"])
 
         # 2. Bootstrap phase: bounded Go compiler jobs and limit
         env_boot = engine.build_env(plan, self.root / "build_test", phase="bootstrap")
@@ -170,7 +170,8 @@ class TestOomSwap(unittest.TestCase):
             self.assertNotIn("MemorySwapMax=", joined)
             cmd_exec = engine._cgroup_run_prefix("exec")
             joined_exec = " ".join(cmd_exec)
-            self.assertIn("MemoryMax=13G", joined_exec)
+            self.assertIn("MemoryHigh=8G", joined_exec)
+            self.assertIn("MemoryMax=9500M", joined_exec)
             self.assertIn("MemorySwapMax=6G", joined_exec)
 
 

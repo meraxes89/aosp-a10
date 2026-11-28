@@ -218,22 +218,46 @@ def reclaim_disk() -> List[str]:
     return removed
 
 
-def protect_runner_processes(swappiness: int = 10) -> None:
-    """Shield the GitHub Actions runner agent and build orchestrator from Linux OOM killer."""
+def protect_runner_processes(swappiness: int = 100) -> None:
+    """Shield Runner.(Listener|Worker) in forge.slice/guard and tune kernel VM
+    writeback/swap knobs to prevent 3 GiB dirty bursts into loop+btrfs+zstd."""
     _safe_run(["sudo", "sysctl", "-w",
                f"vm.swappiness={swappiness}",
                "vm.page-cluster=0",
-               "vm.watermark_scale_factor=125",
-               "vm.vfs_cache_pressure=50"],
+               "vm.watermark_scale_factor=200",
+               "vm.vfs_cache_pressure=150",
+               "vm.min_free_kbytes=131072",
+               "vm.dirty_background_bytes=67108864",
+               "vm.dirty_bytes=268435456"],
               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    # Set oom_score_adj to -1000 for all Runner and python orchestrator processes
+
+    # Create cgroup v2 forge.slice/guard (unreclaimable 1400M, swap=0)
+    cg = Path("/sys/fs/cgroup")
+    if (cg / "cgroup.controllers").exists():
+        _safe_run(["sudo", "sh", "-c",
+                   f"echo '+memory +io +pids +cpu' > {cg}/cgroup.subtree_control 2>/dev/null || true; "
+                   f"mkdir -p {cg}/forge.slice {cg}/forge.slice/guard; "
+                   f"echo '+memory +io +pids +cpu' > {cg}/forge.slice/cgroup.subtree_control 2>/dev/null || true; "
+                   f"echo 1400M > {cg}/forge.slice/memory.min 2>/dev/null || true; "
+                   f"echo 1400M > {cg}/forge.slice/guard/memory.min 2>/dev/null || true; "
+                   f"echo 0 > {cg}/forge.slice/guard/memory.swap.max 2>/dev/null || true; "
+                   f"echo 10000 > {cg}/forge.slice/guard/cpu.weight 2>/dev/null || true; "
+                   f"echo 1000 > {cg}/forge.slice/guard/io.weight 2>/dev/null || true"],
+                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    # Pin oom_score_adj and move Runner.(Listener|Worker) into guard cgroup
+    guard_procs = cg / "forge.slice" / "guard" / "cgroup.procs"
     for proc_dir in Path("/proc").glob("[0-9]*"):
         try:
             cmdline = (proc_dir / "cmdline").read_bytes().decode("utf-8", errors="ignore")
             if any(k in cmdline for k in ("Runner.", "actions-runner", "forge_core")):
+                pid = proc_dir.name
                 adj = proc_dir / "oom_score_adj"
                 if adj.exists():
-                    _safe_run(["sudo", "sh", "-c", f"echo -1000 > {adj}"],
+                    _safe_run(["sudo", "sh", "-c", f"echo -500 > {adj}"],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                if "Runner." in cmdline and guard_procs.exists():
+                    _safe_run(["sudo", "sh", "-c", f"echo {pid} > {guard_procs} 2>/dev/null || true"],
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except Exception:
             pass
@@ -374,7 +398,7 @@ def ensure_zram(size_gb: int = 6, algo: str = "lz4") -> bool:
     return False
 
 
-def ensure_zswap(max_pool_percent: int = 25, compressor: str = "lz4") -> bool:
+def ensure_zswap(max_pool_percent: int = 15, compressor: str = "lz4") -> bool:
     """P0-5.1 (OVERHAUL.md): the zram fallback that actually works on GH runners.
 
     On GitHub's Azure kernels `modprobe zram` fails every single run
@@ -407,7 +431,9 @@ def ensure_zswap(max_pool_percent: int = 25, compressor: str = "lz4") -> bool:
                      "analysis runs disk-swap-only")
             return False
         _w("compressor", compressor)
+        _w("zpool", "zsmalloc")
         _w("max_pool_percent", str(max_pool_percent))
+        _w("accept_threshold_percent", "90")
         comp = (base / "compressor").read_text(encoding="utf-8",
                                                errors="replace").strip()
         pct = (base / "max_pool_percent").read_text(encoding="utf-8",

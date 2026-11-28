@@ -187,7 +187,7 @@ class TestPhase2Architecture(unittest.TestCase):
         # Direct ninja bypass launcher
         cmd_direct = engine._launcher(plan, soong_ui, jobs=8, target="bacon", combined=combined)
         self.assertIn("export NINJA_STATUS='[%p %f/%t] ';", cmd_direct)
-        self.assertIn("-f out/combined-qassa.ninja -j 8 bacon", cmd_direct)
+        self.assertIn("-f out/combined-qassa.ninja -j 8 -l 4.5 bacon", cmd_direct)
         self.assertNotIn("--make-mode", cmd_direct)
 
         # Standard soong_ui pipeline launcher

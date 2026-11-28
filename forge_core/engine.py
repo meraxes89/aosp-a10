@@ -64,7 +64,6 @@ CG_PHASE_LIMITS = {
     "exec":     {"MemoryHigh": "8G", "MemoryMax": "9500M",
                  "MemorySwapMax": "6G", "CPUWeight": "20",
                  "IOWeight": "10", "TasksMax": "8192",
-                 "OOMPolicy": "continue", "Slice": "forge.slice",
                  "Delegate": "yes"},
 }
 
@@ -836,19 +835,24 @@ def run_slice(plan, build_root: Path, target: str, budget_s: int,
     fenv.deactivate_swap_chunks(dynamic_swap_chunks)
     elapsed = time.time() - t0
 
-    # Single fallback replay if ninja-direct failed non-zero and wasn't stopped by watchdog
+    # Never replay via unguarded soong_ui when FORGE_REQUIRE_BYPASS=1;
+    # surface the ninja-direct failure immediately instead of waking 32.6 GiB soong_build.
     if mode == "ninja-direct" and rc != 0 and not stopped_by_watchdog.is_set() and not stop_reason["reason"]:
-        rem_budget = int(budget_s - elapsed)
-        if rem_budget > 300:
-            log.warn("bypass execution exited non-zero — replaying via soong_ui once")
-            soong_launcher = _launcher(plan, soong_ui, jobs, target, combined=None, build_root=build_root)
-            t_fb = time.time()
-            with open(build_log, "ab", buffering=0) as logf:
-                fb_proc = subprocess.Popen(["bash", "-c", soong_launcher], cwd=str(build_root),
-                                           stdout=logf, stderr=logf, env=e,
-                                           start_new_session=True)
-            rc = fb_proc.wait()
-            elapsed += (time.time() - t_fb)
+        if os.environ.get("FORGE_REQUIRE_BYPASS") == "1":
+            log.warn(f"ninja-direct exited rc={rc} in {int(elapsed)}s — "
+                     "FORGE_REQUIRE_BYPASS=1 forbids soong_ui replay")
+        else:
+            rem_budget = int(budget_s - elapsed)
+            if rem_budget > 300:
+                log.warn("bypass execution exited non-zero — replaying via soong_ui once")
+                soong_launcher = _launcher(plan, soong_ui, jobs, target, combined=None, build_root=build_root)
+                t_fb = time.time()
+                with open(build_log, "ab", buffering=0) as logf:
+                    fb_proc = subprocess.Popen(["bash", "-c", soong_launcher], cwd=str(build_root),
+                                               stdout=logf, stderr=logf, env=e,
+                                               start_new_session=True)
+                rc = fb_proc.wait()
+                elapsed += (time.time() - t_fb)
 
     # ---- classify -------------------------------------------------------------
     # The stop_reason decides whether resuming is SAFE:

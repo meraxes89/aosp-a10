@@ -133,6 +133,41 @@ class TestA17BypassHardening(unittest.TestCase):
             self.assertIsNotNone(engine.discover_graph(root))
             self.assertIsNone(engine.bypass_ready(root))
 
+    def test_require_bypass_forbids_soong_ui_replay_on_ninja_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "build" / "soong").mkdir(parents=True)
+            (root / "build" / "soong" / "soong_ui.bash").write_text("#!/bin/bash\n", encoding="utf-8")
+            (root / ".source_ready").write_text("ok", encoding="utf-8")
+            combined = root / "out" / "combined-lineage_shiba.ninja"
+            combined.parent.mkdir(parents=True)
+            combined.write_text("subninja\n", encoding="utf-8")
+
+            rom = config.RomProfile(
+                name="LineageOS",
+                android_version=17,
+                manifest_url="https://example.com/m",
+                manifest_branch="lineage-23.2",
+                lunch="lineage_shiba-trunk_staging-userdebug",
+            )
+            rom.compute_key()
+            dev = config.DeviceProfile(name="Pixel 8", codenames=["shiba"])
+            plan = config.Plan(rom=rom, device=dev, version={}, runner_image="ubuntu-24.04", apt_packages=[])
+
+            fake_proc = mock.MagicMock()
+            fake_proc.pid = 999999
+            fake_proc.wait.return_value = 1
+
+            with mock.patch.dict(os.environ, {"FORGE_REQUIRE_BYPASS": "1"}), \
+                 mock.patch("forge_core.engine.bypass_ready", return_value=combined), \
+                 mock.patch("forge_core.engine.subprocess.Popen", return_value=fake_proc) as popen_mock:
+                res = engine.run_slice(plan, root, "bacon", 600, root / "build.log")
+                all_cmds = " ".join(str(c) for c in popen_mock.call_args_list)
+                self.assertIn("combined-lineage_shiba.ninja", all_cmds)
+                self.assertNotIn("--make-mode", all_cmds)
+                self.assertEqual(res["rc"], 1)
+                self.assertEqual(res["classification"], "error")
+
 
 if __name__ == "__main__":
     unittest.main()

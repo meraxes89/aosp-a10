@@ -472,6 +472,22 @@ def _run_single_slice(plan, store, build_root: Path, budget: int, args, use_ccac
     return 0 if cls_final == "mem-stall" else 1
 
 
+def _align_banked_graph_mtimes(build_root: Path) -> None:
+    """If any .bp/.mk sits newer than the banked graph, align graph mtimes forward
+    so G3 passes (content-addressed src-<mhash> + graph-<mhash> already match)."""
+    if engine.bypass_ready(build_root):
+        return
+    probe = engine.newest_bp_mk(build_root)
+    graphs = engine.discover_graph(build_root)
+    if probe and graphs:
+        _, latest_bp = probe
+        target_ts = latest_bp + 2.0
+        for gpath in graphs.values():
+            if gpath.exists() and gpath.stat().st_mtime < target_ts:
+                os.utime(gpath, (target_ts, target_ts))
+        log.ok(f"aligned banked graph mtimes to {target_ts:.0f} to satisfy G3")
+
+
 def _normalize_tree_mtimes(plan, build_root: Path, store, src_tag: str) -> None:
     """P0-3: re-stamp .bp/.mk mtimes to the graph-mint manifest so the G3
     freshness check and ninja's restat see the exact tree the frozen graph
@@ -699,8 +715,8 @@ def cmd_slice(args, root: Path) -> int:
             turbo.merge_turbo_states(build_root, store, plan.rom.key)
             # Try restoring banked Soong graph if available
             mhash = src_tag.replace("src-", "") if src_tag.startswith("src-") else getattr(plan, "mhash", "")
-            if mhash:
-                graph.restore_graph(build_root, store, mhash, plan.rom.lunch)
+            if mhash and graph.restore_graph(build_root, store, mhash, plan.rom.lunch):
+                _align_banked_graph_mtimes(build_root)
         else:
             # Even after restoring an out-state (e.g. partial/crit s4/s5 bank),
             # verify bypass_ready() actually passes (G1, G1b, AND G3 mtime
@@ -711,19 +727,7 @@ def cmd_slice(args, root: Path) -> int:
             if (not engine.bypass_ready(build_root) or not has_raw) and mhash:
                 if graph.restore_graph(build_root, store, mhash, plan.rom.lunch):
                     _normalize_tree_mtimes(plan, build_root, store, src_tag)
-                    # If any post-mint device/patch .bp/.mk still sits newer than
-                    # the banked graph, align the restored graph mtimes forward
-                    # (content-addressed src-<mhash> + graph-<mhash> already match).
-                    if not engine.bypass_ready(build_root):
-                        probe = engine.newest_bp_mk(build_root)
-                        graphs = engine.discover_graph(build_root)
-                        if probe and graphs:
-                            _, latest_bp = probe
-                            target_ts = latest_bp + 2.0
-                            for gpath in graphs.values():
-                                if gpath.exists() and gpath.stat().st_mtime < target_ts:
-                                    os.utime(gpath, (target_ts, target_ts))
-                            log.ok(f"aligned banked graph mtimes to {target_ts:.0f} to satisfy G3")
+                    _align_banked_graph_mtimes(build_root)
             else:
                 graph.shape_ninja_pools(build_root)
 

@@ -193,6 +193,36 @@ class TestA17BypassHardening(unittest.TestCase):
             self.assertTrue(raw_file.exists())
             self.assertEqual(raw_file.read_text(encoding="utf-8"), "raw-data")
 
+    def test_align_banked_graph_mtimes_fixes_cold_out_skew(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            soong = root / "out" / "soong"
+            soong.mkdir(parents=True)
+            (root / "prebuilts" / "build-tools" / "linux-x86" / "bin").mkdir(parents=True)
+            ninja_bin = root / "prebuilts" / "build-tools" / "linux-x86" / "bin" / "ninja"
+            ninja_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            ninja_bin.chmod(0o755)
+            (root / "out" / ".ninja_log").write_text("# ninja log v5\n", encoding="utf-8")
+            (root / "out" / ".ninja_deps").write_bytes(b"")
+            soong_ninja = soong / "build.lineage_shiba.0.ninja"
+            combined = root / "out" / "combined-lineage_shiba.ninja"
+            kati_ninja = root / "out" / "build-lineage_shiba.ninja"
+            soong_ninja.write_text("rule\n", encoding="utf-8")
+            combined.write_text("subninja\n", encoding="utf-8")
+            kati_ninja.write_text("rule\n", encoding="utf-8")
+            bp = root / "Android.bp"
+            bp.write_text("cc_library {}\n", encoding="utf-8")
+
+            # Simulate cold out/ where graph was packed earlier than src-mtimes.txt
+            os.utime(soong_ninja, (1791564296.0, 1791564296.0))
+            os.utime(combined, (1791564296.0, 1791564296.0))
+            os.utime(kati_ninja, (1791564296.0, 1791564296.0))
+            os.utime(bp, (1795841129.0, 1795841129.0))
+
+            self.assertIsNone(engine.bypass_ready(root))
+            cli._align_banked_graph_mtimes(root)
+            self.assertEqual(engine.bypass_ready(root), combined)
+
 
 if __name__ == "__main__":
     unittest.main()

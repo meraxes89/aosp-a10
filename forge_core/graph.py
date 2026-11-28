@@ -33,6 +33,7 @@ SOONG_GRAPH_GLOBS = (
     "soong.environment*",    # soong.environment.used[.<product>.build]
 )
 SOONG_GRAPH_DIRS = (".bootstrap", ".glob", ".minibootstrap")
+SOONG_GRAPH_DIR_GLOBS = ("raw*",)
 # Globs in the out/ ROOT — the direct-ninja execution surface
 GRAPH_OUT_GLOBS = (
     "combined*.ninja", "build-*.ninja", ".ninja_log", ".ninja_deps"
@@ -123,6 +124,12 @@ def bank_graph(build_root: Path, store, mhash: str, lunch: str) -> bool:
             shutil.copytree(src, graph_tree / d, symlinks=True,
                             ignore_dangling_symlinks=True)
             copied += 1
+    for dpat in SOONG_GRAPH_DIR_GLOBS:
+        for src in sorted(soong_dir.glob(dpat)):
+            if src.is_dir():
+                shutil.copytree(src, graph_tree / src.name, symlinks=True,
+                                ignore_dangling_symlinks=True)
+                copied += 1
     # module paths list (lunch -l input for soong_build)
     for rel in GRAPH_EXTRA_FILES:
         src = out_dir.joinpath(*rel)

@@ -168,6 +168,31 @@ class TestA17BypassHardening(unittest.TestCase):
                 self.assertEqual(res["rc"], 1)
                 self.assertEqual(res["classification"], "error")
 
+    def test_bank_graph_includes_soong_raw_dirs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            build_root = root / "aosp"
+            soong = build_root / "out" / "soong"
+            raw_file = soong / "raw-lineage_shiba" / "88" / "88ffef"
+            raw_file.parent.mkdir(parents=True)
+            raw_file.write_text("raw-data", encoding="utf-8")
+            (soong / "build.lineage_shiba.ninja").write_text("rule\n", encoding="utf-8")
+            (build_root / "out" / "combined-lineage_shiba.ninja").write_text("subninja\n", encoding="utf-8")
+            (build_root / "out" / "build-lineage_shiba.ninja").write_text("rule\n", encoding="utf-8")
+            (build_root / "out" / ".ninja_log").write_text("# ninja log v5\n", encoding="utf-8")
+            (build_root / "out" / ".ninja_deps").write_bytes(b"")
+
+            store = Router(backend="fs", fs_root=root / "store")
+            ok = graph.bank_graph(build_root, store, "1e29e74671baae8b", "lineage_shiba-trunk_staging-userdebug")
+            self.assertTrue(ok)
+
+            # Wipe out/ and restore from banked graph -> raw-* file must return
+            import shutil
+            shutil.rmtree(build_root / "out")
+            self.assertTrue(graph.restore_graph(build_root, store, "1e29e74671baae8b", "lineage_shiba-trunk_staging-userdebug"))
+            self.assertTrue(raw_file.exists())
+            self.assertEqual(raw_file.read_text(encoding="utf-8"), "raw-data")
+
 
 if __name__ == "__main__":
     unittest.main()

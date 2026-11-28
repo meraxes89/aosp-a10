@@ -782,7 +782,9 @@ def run_slice(plan, build_root: Path, target: str, budget_s: int,
             else:
                 sat_since = None
             # (c) fill-rate extrapolation: swap saturates within 6 min
-            if not fire and len(swap_hist) >= 10 and sw_tot_kb > 0:
+            # Only arm once memory is genuinely under pressure (sw>=60% and ram>=80%);
+            # otherwise normal startup/graph-load swap bursts (e.g. 0->17%) false-trigger.
+            if not fire and sw_used_pct >= 60.0 and ram_pct >= 80.0 and len(swap_hist) >= 10 and sw_tot_kb > 0:
                 t0, u0 = swap_hist[0]
                 dt = now - t0
                 if dt >= 30.0:

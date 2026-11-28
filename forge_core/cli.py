@@ -707,7 +707,8 @@ def cmd_slice(args, root: Path) -> int:
             # freshness). If the restored state has a stale or incomplete graph,
             # overlay the banked graph-<mhash>-<lunch> + normalize mtimes.
             mhash = src_tag.replace("src-", "") if src_tag.startswith("src-") else getattr(plan, "mhash", "")
-            if not engine.bypass_ready(build_root) and mhash:
+            has_raw = any((build_root / "out" / "soong").glob("raw*"))
+            if (not engine.bypass_ready(build_root) or not has_raw) and mhash:
                 if graph.restore_graph(build_root, store, mhash, plan.rom.lunch):
                     _normalize_tree_mtimes(plan, build_root, store, src_tag)
                     # If any post-mint device/patch .bp/.mk still sits newer than
